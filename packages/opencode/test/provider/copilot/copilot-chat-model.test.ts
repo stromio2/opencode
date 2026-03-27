@@ -1,6 +1,6 @@
 import { OpenAICompatibleChatLanguageModel } from "@/provider/sdk/copilot/chat/openai-compatible-chat-language-model"
 import { describe, test, expect, mock } from "bun:test"
-import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
+import type { JSONSchema7, LanguageModelV3Prompt } from "@ai-sdk/provider"
 
 async function convertReadableStreamToArray<T>(stream: ReadableStream<T>): Promise<T[]> {
   const reader = stream.getReader()
@@ -14,6 +14,37 @@ async function convertReadableStreamToArray<T>(stream: ReadableStream<T>): Promi
 }
 
 const TEST_PROMPT: LanguageModelV3Prompt = [{ role: "user", content: [{ type: "text", text: "Hello" }] }]
+const TEST_TOOLS: Array<{
+  type: "function"
+  name: string
+  description: string
+  inputSchema: JSONSchema7
+}> = [
+  {
+    type: "function",
+    name: "read",
+    description: "Read a file",
+    inputSchema: {
+      type: "object" as const,
+      properties: {
+        filePath: { type: "string" as const },
+      },
+      required: ["filePath"],
+    },
+  },
+  {
+    type: "function",
+    name: "bash",
+    description: "Run a shell command",
+    inputSchema: {
+      type: "object" as const,
+      properties: {
+        command: { type: "string" as const },
+      },
+      required: ["command"],
+    },
+  },
+]
 
 // Fixtures from copilot_test.exs
 const FIXTURES = {
@@ -71,6 +102,16 @@ const FIXTURES = {
     `data: {"choices":[{"finish_reason":"tool_calls","index":0,"delta":{"content":null,"role":"assistant","tool_calls":[{"function":{"arguments":"{}","name":"read_file"},"id":"call_reasoning_only_2","index":1,"type":"function"}]}}],"created":1769917420,"id":"opaque-only","usage":{"completion_tokens":12,"prompt_tokens":123,"prompt_tokens_details":{"cached_tokens":0},"total_tokens":135,"reasoning_tokens":0},"model":"gemini-3-flash-preview"}`,
     `data: [DONE]`,
   ],
+
+  textToolCall: [
+    `data: {"id":"chatcmpl-xml","object":"chat.completion.chunk","created":1677652288,"model":"qwen3-coder:30b","choices":[{"index":0,"delta":{"role":"assistant","content":"<function=read><parameter=filePath>/tmp/demo.txt</parameter></function>"},"finish_reason":"stop"}]}`,
+    `data: [DONE]`,
+  ],
+
+  invalidTextToolCall: [
+    `data: {"id":"chatcmpl-xml","object":"chat.completion.chunk","created":1677652288,"model":"qwen3-coder:30b","choices":[{"index":0,"delta":{"role":"assistant","content":"<function=read><parameter=offset>2</parameter></function>"},"finish_reason":"stop"}]}`,
+    `data: [DONE]`,
+  ],
 }
 
 function createMockFetch(chunks: string[]) {
@@ -97,6 +138,25 @@ function createModel(fetchFn: ReturnType<typeof mock>) {
     url: () => "https://api.test.com/chat/completions",
     headers: () => ({ Authorization: "Bearer test-token" }),
     fetch: fetchFn as any,
+  })
+}
+
+function createLocalModel(fetchFn: ReturnType<typeof mock>) {
+  return new OpenAICompatibleChatLanguageModel("test-model", {
+    provider: "copilot.chat",
+    url: () => "https://api.test.com/chat/completions",
+    headers: () => ({ Authorization: "Bearer test-token" }),
+    fetch: fetchFn as any,
+    textToolCalls: true,
+  })
+}
+
+function createJsonFetch(body: unknown) {
+  return mock(async () => {
+    return new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    })
   })
 }
 
@@ -215,6 +275,7 @@ describe("doStream", () => {
 
     const { stream } = await model.doStream({
       prompt: TEST_PROMPT,
+      tools: TEST_TOOLS,
       includeRawChunks: false,
     })
 
@@ -275,6 +336,7 @@ describe("doStream", () => {
 
     const { stream } = await model.doStream({
       prompt: TEST_PROMPT,
+      tools: TEST_TOOLS,
       includeRawChunks: false,
     })
 
@@ -532,6 +594,100 @@ describe("doStream", () => {
 
     const rawChunks = parts.filter((p) => p.type === "raw")
     expect(rawChunks.length).toBeGreaterThan(0)
+  })
+
+  test("should recover XML tool calls for local models", async () => {
+    const mockFetch = createMockFetch(FIXTURES.textToolCall)
+    const model = createLocalModel(mockFetch)
+
+    const { stream } = await model.doStream({
+      prompt: TEST_PROMPT,
+      includeRawChunks: false,
+    })
+
+    const parts = await convertReadableStreamToArray(stream)
+
+    expect(parts).toContainEqual({
+      type: "tool-input-start",
+      id: expect.any(String),
+      toolName: "read",
+    })
+    expect(parts).toContainEqual({
+      type: "tool-input-end",
+      id: expect.any(String),
+    })
+    expect(parts).toContainEqual({
+      type: "tool-call",
+      toolCallId: expect.any(String),
+      toolName: "read",
+      input: JSON.stringify({ filePath: "/tmp/demo.txt" }),
+    })
+    expect(parts.some((part) => part.type === "text-delta")).toBe(false)
+  })
+
+  test("should surface invalid XML tool calls as invalid tool calls", async () => {
+    const mockFetch = createMockFetch(FIXTURES.invalidTextToolCall)
+    const model = createLocalModel(mockFetch)
+
+    const { stream } = await model.doStream({
+      prompt: TEST_PROMPT,
+      includeRawChunks: false,
+    })
+
+    const parts = await convertReadableStreamToArray(stream)
+    const call = parts.find((part) => part.type === "tool-call")
+
+    expect(call).toMatchObject({
+      type: "tool-call",
+      toolName: "read",
+      input: JSON.stringify({
+        tool: "read",
+        error: "Unable to map arguments for tool 'read'",
+      }),
+    })
+    expect(parts.some((part) => part.type === "text-delta")).toBe(false)
+  })
+})
+
+describe("doGenerate", () => {
+  test("should recover XML tool calls for local models", async () => {
+    const mockFetch = createJsonFetch({
+      id: "chatcmpl-xml",
+      object: "chat.completion",
+      created: 1677652288,
+      model: "qwen3-coder:30b",
+      choices: [
+        {
+          index: 0,
+          message: {
+            role: "assistant",
+            content: "<tool_call><tool>bash</tool><parameter=command>pwd</parameter></tool_call>",
+          },
+          finish_reason: "stop",
+        },
+      ],
+      usage: {
+        prompt_tokens: 10,
+        completion_tokens: 5,
+        total_tokens: 15,
+      },
+    })
+    const model = createLocalModel(mockFetch)
+
+    const result = await model.doGenerate({
+      prompt: TEST_PROMPT,
+      tools: TEST_TOOLS,
+    })
+
+    expect(result.content).toContainEqual({
+      type: "tool-call",
+      toolCallId: expect.any(String),
+      toolName: "bash",
+      input: JSON.stringify({
+        command: "pwd",
+        description: "Runs shell command",
+      }),
+    })
   })
 })
 

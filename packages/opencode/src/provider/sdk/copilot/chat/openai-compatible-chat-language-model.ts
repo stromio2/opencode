@@ -29,6 +29,7 @@ import { type OpenAICompatibleChatModelId, openaiCompatibleProviderOptions } fro
 import { defaultOpenAICompatibleErrorStructure, type ProviderErrorStructure } from "../openai-compatible-error"
 import type { MetadataExtractor } from "./openai-compatible-metadata-extractor"
 import { prepareTools } from "./openai-compatible-prepare-tools"
+import { ToolCallFallback } from "./tool-call-fallback"
 
 export type OpenAICompatibleChatConfig = {
   provider: string
@@ -48,6 +49,7 @@ export type OpenAICompatibleChatConfig = {
    * The supported URLs for the model.
    */
   supportedUrls?: () => LanguageModelV3["supportedUrls"]
+  textToolCalls?: boolean
 }
 
 export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
@@ -191,6 +193,7 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
 
   async doGenerate(options: LanguageModelV3CallOptions) {
     const { args, warnings } = await this.getArgs({ ...options })
+    const recover = this.config.textToolCalls && Array.isArray(args.tools) && args.tools.length > 0
 
     const body = JSON.stringify(args)
 
@@ -213,10 +216,37 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
 
     const choice = responseBody.choices[0]
     const content: Array<LanguageModelV3Content> = []
+    const parsed =
+      recover && choice.message.tool_calls == null
+        ? ToolCallFallback.parse(choice.message.content ?? "")
+        : undefined
 
     // text content:
     const text = choice.message.content
-    if (text != null && text.length > 0) {
+    if (ToolCallFallback.hasCall(parsed)) {
+      content.push({
+        type: "tool-call",
+        toolCallId: parsed.call.id,
+        toolName: parsed.call.name,
+        input: parsed.call.input,
+        providerMetadata: choice.message.reasoning_opaque
+          ? { copilot: { reasoningOpaque: choice.message.reasoning_opaque } }
+          : undefined,
+      })
+    } else if (ToolCallFallback.hasError(parsed)) {
+      content.push({
+        type: "tool-call",
+        toolCallId: generateId(),
+        toolName: parsed.error.name || "invalid",
+        input: JSON.stringify({
+          tool: parsed.error.name || "unknown",
+          error: parsed.error.error,
+        }),
+        providerMetadata: choice.message.reasoning_opaque
+          ? { copilot: { reasoningOpaque: choice.message.reasoning_opaque } }
+          : undefined,
+      })
+    } else if (text != null && text.length > 0) {
       content.push({
         type: "text",
         text,
@@ -304,6 +334,7 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
 
   async doStream(options: LanguageModelV3CallOptions) {
     const { args, warnings } = await this.getArgs({ ...options })
+    const recover = this.config.textToolCalls && Array.isArray(args.tools) && args.tools.length > 0
 
     const body = {
       ...args,
@@ -375,6 +406,7 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
     let isActiveReasoning = false
     let isActiveText = false
     let reasoningOpaque: string | undefined
+    let text = ""
 
     return {
       stream: response.pipeThrough(
@@ -496,31 +528,35 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
             }
 
             if (delta.content) {
-              // If reasoning was active and we're starting text, end reasoning first
-              // This handles the case where reasoning_opaque and content come in the same chunk
-              if (isActiveReasoning && !isActiveText) {
-                controller.enqueue({
-                  type: "reasoning-end",
-                  id: "reasoning-0",
-                  providerMetadata: reasoningOpaque ? { copilot: { reasoningOpaque } } : undefined,
-                })
-                isActiveReasoning = false
-              }
+              if (recover) {
+                text += delta.content
+              } else {
+                // If reasoning was active and we're starting text, end reasoning first
+                // This handles the case where reasoning_opaque and content come in the same chunk
+                if (isActiveReasoning && !isActiveText) {
+                  controller.enqueue({
+                    type: "reasoning-end",
+                    id: "reasoning-0",
+                    providerMetadata: reasoningOpaque ? { copilot: { reasoningOpaque } } : undefined,
+                  })
+                  isActiveReasoning = false
+                }
 
-              if (!isActiveText) {
+                if (!isActiveText) {
+                  controller.enqueue({
+                    type: "text-start",
+                    id: "txt-0",
+                    providerMetadata: reasoningOpaque ? { copilot: { reasoningOpaque } } : undefined,
+                  })
+                  isActiveText = true
+                }
+
                 controller.enqueue({
-                  type: "text-start",
+                  type: "text-delta",
                   id: "txt-0",
-                  providerMetadata: reasoningOpaque ? { copilot: { reasoningOpaque } } : undefined,
+                  delta: delta.content,
                 })
-                isActiveText = true
               }
-
-              controller.enqueue({
-                type: "text-delta",
-                id: "txt-0",
-                delta: delta.content,
-              })
             }
 
             if (delta.tool_calls != null) {
@@ -652,6 +688,74 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
                 // Include reasoning_opaque for Copilot multi-turn reasoning
                 providerMetadata: reasoningOpaque ? { copilot: { reasoningOpaque } } : undefined,
               })
+            }
+
+            if (recover) {
+              const parsed = ToolCallFallback.parse(text)
+              if (ToolCallFallback.hasCall(parsed)) {
+                controller.enqueue({
+                  type: "tool-input-start",
+                  id: parsed.call.id,
+                  toolName: parsed.call.name,
+                })
+                controller.enqueue({
+                  type: "tool-input-delta",
+                  id: parsed.call.id,
+                  delta: parsed.call.input,
+                })
+                controller.enqueue({
+                  type: "tool-input-end",
+                  id: parsed.call.id,
+                })
+                controller.enqueue({
+                  type: "tool-call",
+                  toolCallId: parsed.call.id,
+                  toolName: parsed.call.name,
+                  input: parsed.call.input,
+                  providerMetadata: reasoningOpaque ? { copilot: { reasoningOpaque } } : undefined,
+                })
+              } else if (ToolCallFallback.hasError(parsed)) {
+                const id = generateId()
+                controller.enqueue({
+                  type: "tool-input-start",
+                  id,
+                  toolName: parsed.error.name || "invalid",
+                })
+                controller.enqueue({
+                  type: "tool-input-delta",
+                  id,
+                  delta: JSON.stringify({
+                    tool: parsed.error.name || "unknown",
+                    error: parsed.error.error,
+                  }),
+                })
+                controller.enqueue({
+                  type: "tool-input-end",
+                  id,
+                })
+                controller.enqueue({
+                  type: "tool-call",
+                  toolCallId: id,
+                  toolName: parsed.error.name || "invalid",
+                  input: JSON.stringify({
+                    tool: parsed.error.name || "unknown",
+                    error: parsed.error.error,
+                  }),
+                  providerMetadata: reasoningOpaque ? { copilot: { reasoningOpaque } } : undefined,
+                })
+              } else if (text.length > 0) {
+                controller.enqueue({
+                  type: "text-start",
+                  id: "txt-0",
+                  providerMetadata: reasoningOpaque ? { copilot: { reasoningOpaque } } : undefined,
+                })
+                controller.enqueue({
+                  type: "text-delta",
+                  id: "txt-0",
+                  delta: text,
+                })
+                controller.enqueue({ type: "text-end", id: "txt-0" })
+              }
             }
 
             if (isActiveText) {

@@ -33,6 +33,12 @@ export interface OpenaiCompatibleProviderSettings {
    * Custom fetch implementation.
    */
   fetch?: FetchFunction
+
+  /**
+   * Buffer assistant text and recover XML/plaintext tool calls.
+   * Intended for local OpenAI-compatible servers that do not emit structured tool_calls reliably.
+   */
+  textToolCalls?: boolean
 }
 
 export interface OpenaiCompatibleProvider {
@@ -71,6 +77,7 @@ export function createOpenaiCompatible(options: OpenaiCompatibleProviderSettings
       headers: getHeaders,
       url: ({ path }) => `${baseURL}${path}`,
       fetch: options.fetch,
+      textToolCalls: options.textToolCalls,
     })
   }
 

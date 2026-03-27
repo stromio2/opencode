@@ -31,6 +31,7 @@ import { createOpenAI } from "@ai-sdk/openai"
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible"
 import { createOpenRouter } from "@openrouter/ai-sdk-provider"
 import { createOpenaiCompatible as createGitHubCopilotOpenAICompatible } from "./sdk/copilot"
+import { createOpenaiCompatible as createLocalOpenAICompatible } from "./sdk/copilot"
 import { createXai } from "@ai-sdk/xai"
 import { createMistral } from "@ai-sdk/mistral"
 import { createGroq } from "@ai-sdk/groq"
@@ -108,6 +109,21 @@ export namespace Provider {
       status: res.status,
       statusText: res.statusText,
     })
+  }
+
+  function local(url: string) {
+    try {
+      const parsed = new URL(url)
+      const host = parsed.hostname.toLowerCase()
+      if (host === "localhost" || host === "127.0.0.1" || host === "::1") return true
+      if (host.endsWith(".local")) return true
+      if (/^10\./.test(host)) return true
+      if (/^192\.168\./.test(host)) return true
+      const match = /^172\.(\d+)\./.exec(host)
+      return Boolean(match && Number(match[1]) >= 16 && Number(match[1]) <= 31)
+    } catch {
+      return false
+    }
   }
 
   type BundledSDK = {
@@ -1310,7 +1326,10 @@ export namespace Provider {
         return wrapSSE(res, chunkTimeout, chunkAbortCtl)
       }
 
-      const bundledFn = BUNDLED_PROVIDERS[model.api.npm]
+      const bundledFn =
+        model.api.npm === "@ai-sdk/openai-compatible" && typeof options["baseURL"] === "string" && local(options["baseURL"])
+          ? (opts: Record<string, unknown>) => createLocalOpenAICompatible({ ...opts, textToolCalls: true })
+          : BUNDLED_PROVIDERS[model.api.npm]
       if (bundledFn) {
         log.info("using bundled provider", {
           providerID: model.providerID,
